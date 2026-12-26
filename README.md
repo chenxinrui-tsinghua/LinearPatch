@@ -113,12 +113,16 @@ CUDA_VISIBLE_DEVICES=0 python main_distill.py \
 --weight_lr 1e-4 \
 --save_prune_dir ./exp_save_model/ \
 --cache_dir ./cache/ \
---insert_type "rotate" \ # choice: ["rotate", "diag"], "diag" denotes only with diagonal matrix alignment, "rotate" denotes with Hadamard rotation, 
---distill_type "train_free" \ # choice: ["train_free", "output_kl"]
+--insert_type "rotate" \
+--distill_type "train_free" \
 --eval_ppl \
 --eval_tasks "wsc273,hellaswag,piqa,arc_easy,arc_challenge,boolq,winogrande,race,copa"
 ```
 
+
+Use `--insert_type rotate` for Hadamard rotation with channel scaling or `--insert_type diag` for channel scaling alone.
+Use `--distill_type output_kl` to run offline distillation with the top 100 teacher logits. The runner builds a separate `topk_100` cache for these targets.
+Pass `--mmlu_data_dir /path/to/mmlu/data` if you also want to evaluate on a local MMLU dataset.
 
 ## Results
 

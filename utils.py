@@ -54,7 +54,7 @@ def create_logger(output_dir, dist_rank=0, name=''):
             logging.Formatter(fmt=color_fmt, datefmt='%Y-%m-%d %H:%M:%S'))
         logger.addHandler(console_handler)
     import time
-    formatted_time = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
+    formatted_time = time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime())
     # create file handlers
     file_handler = logging.FileHandler(os.path.join(output_dir, f'log_{dist_rank}_{formatted_time}.txt'), mode='a')
     file_handler.setLevel(logging.DEBUG)

@@ -101,6 +101,7 @@ def main():
     parser.add_argument("--ppl_seqlen", type=int, default=2048, help="input sequence length for evaluating perplexity")
     parser.add_argument("--seed", type=int, default=2, help="Seed for sampling the calibration data.")
     parser.add_argument("--eval_ppl", action="store_true",help="evaluate perplexity on wikitext2, ptb and c4")
+    parser.add_argument("--mmlu_data_dir", type=str, help="Evaluate MMLU using the dataset at this directory")
     parser.add_argument("--eval_tasks", type=str,default="", help="exampe:piqa,arc_easy,arc_challenge,hellaswag,winogrande")
     parser.add_argument("--eval_batch_size", type=int, default=16)
     parser.add_argument("--weight_lr", type=float, default=1e-5, help="lr of full-precision weights")
@@ -126,93 +127,94 @@ def main():
         args.save_prune_dir = os.path.join(args.save_prune_dir,
                      f"{model_name}_prune{args.total_num_prune}_{args.net}_{args.insert_type}_{args.distill_type}_trainsize{args.train_size}")
         Path(args.save_prune_dir).mkdir(parents=True, exist_ok=True)
-    logger = utils.create_logger(args.save_prune_dir, dist_rank=f"{model_name}")
+    output_dir = args.save_prune_dir or args.cache_dir or "."
+    logger = utils.create_logger(output_dir, dist_rank=model_name)
     logger.info(args)
     
     if args.net is None:
         args.net = args.model.split('/')[-1]
         logger.info(f"net is None, setting as {args.net}")
 
-        config = AutoConfig.from_pretrained(args.model)
-        model = AutoModelForCausalLM.from_pretrained(args.model, config=config, device_map='cpu',torch_dtype=torch.float16)
-        tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=False, legacy=False)
-        for param in model.parameters():
-            param.requires_grad = False
+    config = AutoConfig.from_pretrained(args.model)
+    model = AutoModelForCausalLM.from_pretrained(args.model, config=config, device_map='cpu',torch_dtype=torch.float16)
+    tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=False, legacy=False)
+    for param in model.parameters():
+        param.requires_grad = False
 
-        tick = time.time()
-        # load calibration dataset
-        cache_trainloader = f'{args.cache_dir}/dataloader_{args.net}_{args.calib_dataset}_{args.train_size}_{args.val_size}_{args.training_seqlen}_train.cache'
-        cache_valloader = f'{args.cache_dir}/dataloader_{args.net}_{args.calib_dataset}_{args.train_size}_{args.val_size}_{args.training_seqlen}_val.cache'
-        if os.path.exists(cache_trainloader) and os.path.exists(cache_valloader):
-            trainloader = torch.load(cache_trainloader)
-            logger.info(f"load trainloader from {cache_trainloader}")
-            valloader = torch.load(cache_valloader)
-            logger.info(f"load valloader from {cache_valloader}")
+    tick = time.time()
+    # load calibration dataset
+    cache_trainloader = f'{args.cache_dir}/dataloader_{args.net}_{args.calib_dataset}_{args.train_size}_{args.val_size}_{args.training_seqlen}_train.cache'
+    cache_valloader = f'{args.cache_dir}/dataloader_{args.net}_{args.calib_dataset}_{args.train_size}_{args.val_size}_{args.training_seqlen}_val.cache'
+    if os.path.exists(cache_trainloader) and os.path.exists(cache_valloader):
+        trainloader = torch.load(cache_trainloader)
+        logger.info(f"load trainloader from {cache_trainloader}")
+        valloader = torch.load(cache_valloader)
+        logger.info(f"load valloader from {cache_valloader}")
+    else:
+        trainloader, valloader = get_loaders(
+            args.calib_dataset,
+            tokenizer,
+            args.train_size,
+            args.val_size,
+            seed=args.seed,
+            seqlen=args.training_seqlen,
+        )
+        torch.save(trainloader, cache_trainloader)
+        torch.save(valloader, cache_valloader)
+
+    init_num_layer = len(model.model.layers)
+
+    before_pruning_parameters = sum(p.numel() for p in model.parameters())
+    num_to_prune = args.total_num_prune
+
+    layer, start_l, end_l, similarity, scale_params, t1, t2 = select_layer(model, trainloader, num_to_prune, args.insert_type, dev)
+    logger.info(f"Layer select time cost {t1}s, scale calculation time cost {t2} s")
+    logger.info(f"Pruning {layer}/{init_num_layer} layers from {start_l} to {end_l} layer with similarity {similarity}")
+
+
+    if args.distill_type != 'train_free' and args.insert_type != 'none':
+        model_name = args.model.split("/")[-1]
+        train_offline_path = f'{args.cache_dir}/trainloader_{model_name}_{args.calib_dataset}_{args.train_size}_{args.val_size}_{args.training_seqlen}/'
+        train_offline_loader = get_offline_dataset(model, trainloader, end_l, train_offline_path, args, dev)
+        val_offline_path = f'{args.cache_dir}/valloader_{model_name}_{args.calib_dataset}_{args.train_size}_{args.val_size}_{args.training_seqlen}/'
+        val_offline_loader = get_offline_dataset(model, valloader, end_l, val_offline_path, args, dev)
+
+    model.model.layers = nn.ModuleList([layer for i, layer in enumerate(model.model.layers) if i < start_l or i >= end_l])
+    pmodel = model
+
+    if args.insert_type != 'none':
+        if args.insert_type == "rotate":
+            handles = register_linear_patch(pmodel, start_l, scale_params, dev, rotated=True)
+        elif args.insert_type == "diag":
+            handles = register_linear_patch(pmodel, start_l, scale_params, dev, rotated=False)
         else:
-            trainloader, valloader = get_loaders(
-                args.calib_dataset,
-                tokenizer,
-                args.train_size,
-                args.val_size,
-                seed=args.seed,
-                seqlen=args.training_seqlen,
-            )
-            torch.save(trainloader, cache_trainloader)
-            torch.save(valloader, cache_valloader)
-              
-        init_num_layer = len(model.model.layers)
-
-        before_pruning_parameters = sum(p.numel() for p in model.parameters())
-        num_to_prune = args.total_num_prune
-
-        layer, start_l, end_l, similarity, scale_params, t1, t2 = select_layer(model, trainloader, num_to_prune, args.insert_type, dev)
-        logger.info(f"Layer select time cost {t1}s, scale calculation time cost {t2} s")
-        logger.info(f"Pruning {layer}/{init_num_layer} layers from {start_l} to {end_l} layer with similarity {similarity}")
+            print("Invalid insert type, set to none")
 
 
-        if args.distill_type != 'train_free' and args.insert_type != 'none':
-            model_name = args.model.split("/")[-1]
-            train_offline_path = f'{args.cache_dir}/trainloader_{model_name}_{args.calib_dataset}_{args.train_size}_{args.val_size}_{args.training_seqlen}/'
-            train_offline_loader = get_offline_dataset(model, trainloader, end_l, train_offline_path, args, dev)
-            val_offline_path = f'{args.cache_dir}/valloader_{model_name}_{args.calib_dataset}_{args.train_size}_{args.val_size}_{args.training_seqlen}/'
-            val_offline_loader = get_offline_dataset(model, valloader, end_l, val_offline_path, args, dev)
-
-        model.model.layers = nn.ModuleList([layer for i, layer in enumerate(model.model.layers) if i < start_l or i >= end_l])
-        pmodel = model
-
-        if args.insert_type != 'none':
-            if args.insert_type == "rotate":
-                handles = register_linear_patch(pmodel, start_l, scale_params, dev, rotated=True)
-            elif args.insert_type == "diag":
-                handles = register_linear_patch(pmodel, start_l, scale_params, dev, rotated=False)
-            else:
-                print("Invalid insert type, set to none")
-
-
-        after_pruning_parameters = sum(p.numel() for p in pmodel.parameters())
+    after_pruning_parameters = sum(p.numel() for p in pmodel.parameters())
 
 
 
-        logger.info(
-            "#PruneLayer: {} #Param before: {}, #Param after: {}, PruneRatio = {:.4f}%".format(end_l - start_l,
-                                                                                               before_pruning_parameters,
-                                                                                               after_pruning_parameters,
-                                                                                               100 - 100.0 * after_pruning_parameters / before_pruning_parameters))
+    logger.info(
+        "#PruneLayer: {} #Param before: {}, #Param after: {}, PruneRatio = {:.4f}%".format(end_l - start_l,
+                                                                                           before_pruning_parameters,
+                                                                                           after_pruning_parameters,
+                                                                                           100 - 100.0 * after_pruning_parameters / before_pruning_parameters))
 
 
 
-        if args.distill_type != 'train_free' and args.insert_type != 'none':
+    if args.distill_type != 'train_free' and args.insert_type != 'none':
 
-            pmodel = distill_loop(
-                source_layer=end_l,
-                pruned_model=pmodel,
-                target_layer=start_l,
-                args=args,
-                trainloader=train_offline_loader,
-                valloader=val_offline_loader,
-                logger=logger,
-            )
-        logger.info(f"time cost {(time.time()-tick)/60} minutes")
+        pmodel = distill_loop(
+            source_layer=end_l,
+            pruned_model=pmodel,
+            target_layer=start_l,
+            args=args,
+            trainloader=train_offline_loader,
+            valloader=val_offline_loader,
+            logger=logger,
+        )
+    logger.info(f"time cost {(time.time()-tick)/60} minutes")
 
     torch.cuda.empty_cache()
     pmodel = pmodel.cpu().half()
@@ -231,13 +233,13 @@ def main():
 
     evaluate(pmodel, tokenizer, args, logger)
 
-    from eval.mmlu_eval import run_mmlu_eval
-    mmlu_num_few_shots = [5]
-    for num_few_shots in mmlu_num_few_shots:
-        save_dir = os.path.join(args.save_prune_dir, f"mmlu-{num_few_shots}-shot")
+    if args.mmlu_data_dir:
+        from eval.mmlu_eval import run_mmlu_eval
+
+        num_few_shots = 5
+        save_dir = os.path.join(output_dir, f"mmlu-{num_few_shots}-shot")
         print(save_dir)
-        run_mmlu_eval(model, tokenizer, model_name,
-                      num_few_shots, "/path-to/datasets/mmlu_no_train/data/", save_dir)
+        run_mmlu_eval(pmodel, tokenizer, model_name, num_few_shots, args.mmlu_data_dir, save_dir)
 
 
 if __name__ == "__main__":

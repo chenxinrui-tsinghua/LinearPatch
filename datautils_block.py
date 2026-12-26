@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch
 from torch.utils.data import Dataset, DataLoader
 import os
+from tempfile import TemporaryDirectory
 
 def get_wikitext2(tokenizer, train_size, val_size, seed, seqlen, test_only):
     print("get wikitext2")
@@ -234,53 +235,58 @@ def test_ppl(model, tokenizer, datasets=['wikitext2'],ppl_seqlen=2048):
     return results
 
 
+OFFLINE_DISTILL_TOP_K = 100
+
+
 class InferenceDataset(Dataset):
     def __init__(self, save_dir, cache_bs, size):
         self.save_dir = save_dir
         self.len = size
         self.cache_bs = cache_bs
-        self.data_idx = 0
+        self.cached_file_idx = None
         self.cache = None
 
     def __len__(self):
         return self.len
 
     def __getitem__(self, idx):
-
-        data_idx = idx % self.cache_bs
-        if data_idx == 0:
-            file_idx = idx // self.cache_bs
+        file_idx, data_idx = divmod(idx, self.cache_bs)
+        if self.cached_file_idx != file_idx:
             cache_path = os.path.join(self.save_dir, f'data_cache_{file_idx}.pt')
-            self.cache = torch.load(cache_path)
-            self.data_idx += self.cache_bs
-
+            self.cache = torch.load(cache_path, weights_only=True)
+            self.cached_file_idx = file_idx
         return self.cache[data_idx]
 
+
 def get_offline_dataset(model, trainloader, source_layer, save_dir, args, dev, cache_bs=500):
+    # Legacy entries in save_dir contain the K=50 ablation targets.
+    cache_dir = os.path.join(save_dir, f'topk_{OFFLINE_DISTILL_TOP_K}')
+    size = len(trainloader)
+    if not os.path.isdir(cache_dir):
+        os.makedirs(save_dir, exist_ok=True)
+        model.to(dev).half().eval()
 
-    if os.path.exists(save_dir):
-        inference_dataset = InferenceDataset(save_dir, cache_bs, len(trainloader))
-        target_loader = DataLoader(inference_dataset, batch_size=args.batch_size, shuffle=False)
-        return target_loader
-
-    os.makedirs(save_dir, exist_ok=True)
-    model.to(dev).half().eval()
-
-    with torch.no_grad():
-        batch_list = []
-        for i, batch in tqdm(enumerate(trainloader), total=len(trainloader), desc="Generating offline dataset"):
-            t_outputs = model(batch[0].to(dev))[0]
-            topk_logits, topk_indices = torch.topk(t_outputs, 50, dim=-1)
-            t_probs = torch.softmax(topk_logits, dim=-1)  # [1, 2048, 100]
-            data = (batch[0].cpu(), t_probs.half().cpu(), topk_indices[0].cpu())
-            batch_list.append(data)
-
-            if (i + 1) % cache_bs == 0 or i == len(trainloader) - 1:
-                file_idx = i // cache_bs
-                torch.save(batch_list, os.path.join(save_dir, f'data_cache_{file_idx}.pt'))
+        # Publish only a complete cache so a retry cannot load partial targets.
+        with TemporaryDirectory(dir=save_dir, prefix='.building-') as staging_dir:
+            with torch.no_grad():
                 batch_list = []
+                for i, batch in enumerate(tqdm(trainloader, total=size, desc="Generating offline dataset")):
+                    t_outputs = model(batch[0].to(dev))[0]
+                    topk_logits, topk_indices = torch.topk(t_outputs, OFFLINE_DISTILL_TOP_K, dim=-1)
+                    t_probs = torch.softmax(topk_logits, dim=-1)
+                    batch_list.append((batch[0].cpu(), t_probs.half().cpu(), topk_indices[0].cpu()))
 
-    inference_dataset = InferenceDataset(save_dir, cache_bs, len(trainloader))
-    target_loader = DataLoader(inference_dataset, batch_size=args.batch_size, shuffle=True)
+                    if (i + 1) % cache_bs == 0 or i + 1 == size:
+                        file_idx = i // cache_bs
+                        torch.save(batch_list, os.path.join(staging_dir, f'data_cache_{file_idx}.pt'))
+                        batch_list = []
 
-    return target_loader
+            try:
+                os.rename(staging_dir, cache_dir)
+            except OSError:
+                # A concurrent run may already have published the same cache.
+                if not os.path.isdir(cache_dir):
+                    raise
+
+    inference_dataset = InferenceDataset(cache_dir, cache_bs, size)
+    return DataLoader(inference_dataset, batch_size=args.batch_size, shuffle=False)

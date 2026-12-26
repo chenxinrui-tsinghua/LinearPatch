@@ -78,7 +78,7 @@ def get_pruned_layer_with_cosine(model, trainloader, num_to_prune, device):
         num_sample -= 1
 
         for i in range(1, max_start):
-            cosine_sim[i] += torch.cosine_similarity(act[i], act[i+num_to_prune]).mean()
+            cosine_sim[i] += torch.cosine_similarity(act[i], act[i + num_to_prune], dim=-1).mean()
 
         if not num_sample:
             break
